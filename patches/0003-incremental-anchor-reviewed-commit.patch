@@ -1,0 +1,99 @@
+diff --git a/pr_agent/git_providers/github_provider.py b/pr_agent/git_providers/github_provider.py
+index 42e190f..595a96c 100644
+--- a/pr_agent/git_providers/github_provider.py
++++ b/pr_agent/git_providers/github_provider.py
+@@ -429,8 +429,40 @@ class GithubProvider(GitProvider):
+         committer_date = getattr(getattr(commit.commit, 'committer', None), 'date', None)
+         return committer_date or commit.commit.author.date
+ 
++    # The persistent review comment names the commit its review read:
++    # "... updated until commit <url>/commit/<sha>" (git_provider.updated_until_commit).
++    _REVIEWED_COMMIT = re.compile(r"updated until commit \S*/commit/([0-9a-fA-F]{7,40})")
++
++    def _reviewed_commit_sha(self) -> str:
++        """The commit the previous review read, as its own comment records it.
++
++        The persistent review comment is EDITED IN PLACE, so its `created_at` is the
++        first review this PR ever had, not the last one: anchoring a commit range on
++        it re-reviews every commit of the PR on every push. The body names the head
++        the review read, which is the anchor that cannot drift.
++        """
++        body = getattr(self.previous_review, "body", "") or ""
++        match = self._REVIEWED_COMMIT.search(body)
++        return match.group(1).lower() if match else ""
++
+     def get_commit_range(self):
+-        last_review_time = self.previous_review.created_at
++        last_seen_sha = self._reviewed_commit_sha()
++        if last_seen_sha:
++            for index, commit in enumerate(self.pr_commits):
++                if commit.sha.lower() == last_seen_sha:
++                    self.incremental.last_seen_commit = commit
++                    newer = self.pr_commits[index + 1:]
++                    self.incremental.first_new_commit = newer[0] if newer else None
++                    return newer
++            get_logger().info(
++                f"The reviewed commit {last_seen_sha} is not in the commit list "
++                "(rewritten by a force-push?); falling back to the review's time"
++            )
++        # No recorded commit (an older comment, or a full review): fall back to the
++        # review's last update, not its creation — the comment is edited in place.
++        created = self.previous_review.created_at
++        updated = getattr(self.previous_review, "updated_at", None)
++        last_review_time = updated if updated and updated > created else created
+         first_new_commit_index = None
+         for index in range(len(self.pr_commits) - 1, -1, -1):
+             if self._commit_timeline_date(self.pr_commits[index]) > last_review_time:
+diff --git a/tests/unittest/test_github_provider_incremental.py b/tests/unittest/test_github_provider_incremental.py
+index 9f73dd2..aa83c93 100644
+--- a/tests/unittest/test_github_provider_incremental.py
++++ b/tests/unittest/test_github_provider_incremental.py
+@@ -148,3 +148,48 @@ def test_previous_review_uses_latest_matching_comment_authored_by_pr_agent():
+ 
+     assert provider.get_previous_review(full=True, incremental=False) is agent
+     assert provider.is_comment_authored_by_pr_agent.call_args_list == [call(foreign), call(agent)]
++
++
++def test_commit_range_anchors_on_the_commit_the_previous_review_recorded():
++    # The persistent review comment is edited in place, so its created_at is the
++    # PR's FIRST review; the body names the head the last review read.
++    older = _commit("aaaaaaa", author_date=datetime(2026, 1, 1))
++    seen = _commit("bbbbbbb", author_date=datetime(2026, 1, 2))
++    newer = _commit("ccccccc", author_date=datetime(2026, 1, 3))
++    provider = _make_provider([older, seen, newer])
++    provider.previous_review = SimpleNamespace(
++        created_at=datetime(2026, 1, 1),
++        updated_at=datetime(2026, 1, 3),
++        body="#### (Review updated until commit https://github.com/o/r/commit/bbbbbbb)",
++    )
++
++    assert provider.get_commit_range() == [newer]
++    assert provider.incremental.last_seen_commit is seen
++    assert provider.incremental.first_new_commit is newer
++
++
++def test_commit_range_falls_back_to_the_comment_last_update_not_its_creation():
++    seen = _commit("bbbbbbb", author_date=datetime(2026, 1, 2))
++    newer = _commit("ccccccc", author_date=datetime(2026, 1, 3))
++    provider = _make_provider([seen, newer])
++    provider.previous_review = SimpleNamespace(
++        created_at=datetime(2026, 1, 1),
++        updated_at=datetime(2026, 1, 2),
++        body="no commit named here",
++    )
++
++    assert provider.get_commit_range() == [newer]
++    assert provider.incremental.last_seen_commit is seen
++
++
++def test_commit_range_with_a_recorded_commit_missing_from_the_list_falls_back_to_time():
++    seen = _commit("bbbbbbb", author_date=datetime(2026, 1, 2))
++    newer = _commit("ccccccc", author_date=datetime(2026, 1, 3))
++    provider = _make_provider([seen, newer])
++    provider.previous_review = SimpleNamespace(
++        created_at=datetime(2026, 1, 1),
++        updated_at=datetime(2026, 1, 2),
++        body="#### (Review updated until commit https://github.com/o/r/commit/deadbeef)",
++    )
++
++    assert provider.get_commit_range() == [newer]
